@@ -7,7 +7,10 @@
 #include <cstring>
 #include <chrono>
 #include <windows.h>
+#include "transfer_fabric/export.hpp"
+#if TF_ENABLE_CUDA
 #include <cuda_runtime.h>
+#endif
 
 using namespace transfer_fabric;
 using clock_type = std::chrono::steady_clock;
@@ -48,6 +51,7 @@ static void bench_file(std::uint64_t sz) {
 }
 
 static void bench_cuda(std::uint64_t sz) {
+#if TF_ENABLE_CUDA
     if (!cuda_available()) { std::printf("cuda: unavailable\n"); return; }
     std::vector<std::uint8_t> a((size_t)sz); for (size_t i=0;i<(size_t)sz;++i) a[i]=(std::uint8_t)(i&0xFF);
     void* dev=nullptr; cudaMalloc(&dev, sz);
@@ -59,6 +63,10 @@ static void bench_cuda(std::uint64_t sz) {
     bool ok = std::memcmp(a.data(), rb.data(), (size_t)sz)==0;
     std::printf("pageable H2D %8llu B   %8.3f GiB/s   ok=%d\n", (unsigned long long)sz, gbps(sz, t1-t0), ok);
     rt.shutdown(); cudaFree(dev);
+#else
+    (void)sz;
+    std::printf("cuda: built without the CUDA backend\n");
+#endif
 }
 
 static void bench_planner(std::uint64_t sz) {

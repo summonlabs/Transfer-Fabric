@@ -82,6 +82,7 @@ Error hash_endpoint_region(std::shared_ptr<EndpointRecord> ep, byte_offset offse
     }
 
     if (ep->desc.kind == EndpointKind::device) {
+#if TF_ENABLE_CUDA
         // read back to a pageable temp buffer and hash
         const byte_count tmp_sz = 16u << 20;
         std::vector<std::uint8_t> buf(static_cast<std::size_t>(tmp_sz));
@@ -90,13 +91,20 @@ Error hash_endpoint_region(std::shared_ptr<EndpointRecord> ep, byte_offset offse
         while (done < len) {
             byte_count n = (len - done) > tmp_sz ? tmp_sz : (len - done);
             char* devptr = static_cast<char*>(ep->desc.base) + (offset + done);
-            cudaMemcpy(buf.data(), devptr, static_cast<std::size_t>(n), cudaMemcpyDeviceToHost);
+            // A failed read-back must not be hashed as if it had succeeded.
+            if (cudaMemcpy(buf.data(), devptr, static_cast<std::size_t>(n), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                return Error(ErrorCategory::backend_failure, "hash: device read-back failed");
+            }
             if (use_crc) crc.update(buf.data(), n); else sha.update(buf.data(), n);
             done += n;
         }
         if (use_crc) { std::uint32_t v = crc.value(); for (int i=0;i<4;++i) digest_out[i] = std::uint8_t((v >> (8*i)) & 0xFF); }
         else { auto d = sha.digest(); digest_out = d; }
         return Error();
+#else
+        // A build without the CUDA backend has no device memory to read back.
+        return Error(ErrorCategory::unsupported_path, "hash: device endpoints need the CUDA backend");
+#endif
     }
 
     // CPU-addressable host / shared / mmap region
