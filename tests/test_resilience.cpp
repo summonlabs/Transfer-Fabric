@@ -517,6 +517,28 @@ TF_TEST(overlapping_ranges_are_refused) {
     TF_CHECK(content(dir.path / "o.bin") == data);
 }
 
+#if defined(_WIN32)
+// "x" and "Local\x" are the same region.
+TF_TEST(overlap_is_seen_through_both_names_of_a_region) {
+    auto data = pattern(300000);
+    std::vector<std::uint8_t> back(data.size(), 0);
+    const std::string name = "tf_alias_" + TransferId::generate().to_string();
+    Runtime rt({});
+    const EndpointHandle plain = add(rt, EndpointDescriptor::shared_region(name, 0, data.size()));
+    const EndpointHandle local = add(rt, EndpointDescriptor::shared_region("Local\\" + name, 0, data.size()));
+    TF_REQUIRE(rt.wait(start(rt, options(add(rt, EndpointDescriptor::host_memory(data.data(), data.size())), plain))));
+    TransferOptions o = options(plain, local);
+    o.source_range = ByteRange{0, 200000};
+    o.destination_range = ByteRange{100, 200000};
+    Error e;
+    const TransferHandle h = rt.submit(o, e);
+    TF_CHECK(e.category == ErrorCategory::invalid_request);
+    if (e.ok()) rt.wait(h);
+    TF_REQUIRE(rt.wait(start(rt, options(local, add(rt, EndpointDescriptor::host_memory(back.data(), back.size()))))));
+    TF_CHECK(back == data);
+}
+#endif
+
 // ---- Verification and status ----------------------------------------------
 TF_TEST(chunks_are_verified_one_by_one) {
     TempDir dir;

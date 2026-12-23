@@ -96,8 +96,9 @@ Error device_copy(const void* src, void* dst, byte_count bytes,
     cudaMemcpyKind kind = kind_for(src_domain, dst_domain);
     cudaError_t e = cudaMemcpy(dst, src, static_cast<std::size_t>(bytes), kind);
     if (e != cudaSuccess) return make_error(e, "cudaMemcpy");
-    // cudaMemcpy returns before a copy between two device regions is done.
-    if (kind == cudaMemcpyDeviceToDevice) {
+    // cudaMemcpy returns before a copy to device memory is done: one from pageable
+    // memory is only staged by then, one between two device regions only queued.
+    if (dst_domain == MemoryDomain::device) {
         e = cudaStreamSynchronize(nullptr);
         if (e != cudaSuccess) return make_error(e, "cudaMemcpy");
     }

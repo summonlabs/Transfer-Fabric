@@ -262,6 +262,27 @@ TF_TEST(cuda_old_error_does_not_fail_a_copy) {
     TF_CHECK(cudaFree(dev) == cudaSuccess);
 }
 
+// A copy to the device is over when device_copy() returns: nothing of it is left
+// on the stream it used.
+TF_TEST(cuda_copy_has_arrived_when_it_returns) {
+    if (!cuda_available()) { TF_CHECK(true); return; }
+    const std::size_t most = 16u << 20;
+    std::vector<std::uint8_t> a(most, 0x5A);
+    void* dev = nullptr;
+    TF_REQUIRE(cudaMalloc(&dev, most) == cudaSuccess);
+    int early = 0;
+    for (std::size_t n : {std::size_t(64u << 10), std::size_t(1u << 20), most}) {
+        for (int round=0; round<100; ++round) {
+            TF_REQUIRE(platform::cuda::device_copy(a.data(), dev, n, MemoryDomain::host_pageable, MemoryDomain::device, 0, g_device).ok());
+            if (cudaStreamQuery(nullptr) != cudaSuccess) ++early;
+            TF_REQUIRE(cudaStreamSynchronize(nullptr) == cudaSuccess);
+        }
+    }
+    TF_EQ(early, 0);
+    (void)cudaGetLastError();
+    TF_CHECK(cudaFree(dev) == cudaSuccess);
+}
+
 TF_TEST(cuda_endpoint_names_its_device) {
     if (!cuda_available()) { TF_CHECK(true); return; }
     std::vector<std::uint8_t> a(4096, 1);

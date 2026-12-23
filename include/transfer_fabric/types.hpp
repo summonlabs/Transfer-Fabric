@@ -74,12 +74,13 @@ struct TF_API ByteRange {
     }
 
     // Return the sub-range [start, start+count) within this range, validated.
+    // `start` counts from the beginning of this range.
     // Returns false if the request is out of bounds or overflows.
     bool subrange(byte_offset start, byte_count count, ByteRange& out) const noexcept {
         byte_offset end;
         if (!end_checked(end)) return false;
-        if (start > end) return false;
-        if (count > (end - start)) return false;
+        if (start > length) return false;
+        if (count > (length - start)) return false;
         out.offset = offset + start;
         out.length = count;
         return true;

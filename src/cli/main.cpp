@@ -206,7 +206,11 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
-        return found->run(json);
+        const int code = found->run(json);
+        // The CUDA driver can end the process on its way out before the C runtime
+        // has written its buffer: the command would succeed without any output.
+        if (std::fflush(stdout) != 0 && code == 0) return fail(found->name, "cannot write the output");
+        return code;
     } catch (const std::exception& e) {
         return fail(found->name, e.what());
     }

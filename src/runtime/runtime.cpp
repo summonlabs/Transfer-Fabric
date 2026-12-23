@@ -9,6 +9,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -136,6 +137,13 @@ bool ranges_cross(std::uint64_t a, std::uint64_t b, byte_count n) noexcept {
     return a < b ? b - a < n : a - b < n;
 }
 
+// "Local\" in front of the name of a shared region only spells out the default.
+std::string_view shared_name(const EndpointRecord& r) noexcept {
+    std::string_view name = r.desc.path;
+    if (name.starts_with("Local\\")) name.remove_prefix(6);
+    return name;
+}
+
 // Whether the two ranges share bytes without being the same range. Copying one
 // over the other piece by piece would read bytes that were already replaced.
 bool overlaps(const EndpointRecord& se, byte_offset so, const EndpointRecord& de, byte_offset dst_off, byte_count n) {
@@ -144,7 +152,7 @@ bool overlaps(const EndpointRecord& se, byte_offset so, const EndpointRecord& de
     auto on_file = [](const EndpointRecord& r) { return r.desc.kind == EndpointKind::file || r.desc.kind == EndpointKind::mmap; };
     if (on_file(se) && on_file(de) && se.file_id != 0 && se.file_id == de.file_id && se.volume_id == de.volume_id)
         return crosses(se.desc.offset + so, de.desc.offset + dst_off);
-    if (se.desc.kind == EndpointKind::shared && de.desc.kind == EndpointKind::shared && se.desc.path == de.desc.path)
+    if (se.desc.kind == EndpointKind::shared && de.desc.kind == EndpointKind::shared && shared_name(se) == shared_name(de))
         return crosses(se.desc.offset + so, de.desc.offset + dst_off);
     if (se.desc.base == nullptr || de.desc.base == nullptr) return false;
     return crosses(reinterpret_cast<std::uintptr_t>(se.desc.base) + so, reinterpret_cast<std::uintptr_t>(de.desc.base) + dst_off);

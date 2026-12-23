@@ -329,6 +329,46 @@ TF_TEST(tcp_success_needs_the_confirmation) {
     TF_CHECK(!s.result.get().ok());
 }
 
+// A client that never reads, so the server is stuck in the middle of a chunk.
+TF_TEST(tcp_malformed_data_ends_a_blocked_send) {
+    TempDir dir;
+    const std::string src = dir.file("src.bin", pattern(16u << 20));
+    Serving s;
+    FakeClient c(s.port);
+    FrameHeader h;
+    h.transfer_id = TransferId(3, 4);
+    h.length = 16u << 20;
+    DecodedFrame f;
+    TF_REQUIRE(c.send(FrameType::hello) && c.until(FrameType::hello_ack, f));
+    TF_REQUIRE(c.send(FrameType::transfer_req, h, request_payload(src)));
+    const Bytes junk(1u << 20, 0xEE);
+    int taken = 0;
+    while (taken < 64 && c.send(junk)) ++taken;
+    c.close();
+    TF_CHECK(taken < 64);   // it does not go on collecting the junk
+    TF_CHECK(s.result.get().category == ErrorCategory::invalid_request);
+}
+
+TF_TEST(tcp_half_closed_client_ends_a_blocked_send) {
+    TempDir dir;
+    const std::string src = dir.file("src.bin", pattern(16u << 20));
+    Serving s;
+    s.server.set_timeout(200ms);
+    FakeClient c(s.port);
+    FrameHeader h;
+    h.transfer_id = TransferId(3, 4);
+    h.length = 16u << 20;
+    Bytes all;
+    Peer::put(all, FrameType::hello);
+    Peer::put(all, FrameType::transfer_req, h, request_payload(src));
+    Peer::put(all, FrameType::bye);   // one frame more than the server asks for
+    TF_REQUIRE(c.send(all));
+    ::shutdown(c.s, SD_SEND);
+    TF_CHECK(s.result.wait_for(5s) == std::future_status::ready);
+    c.close();
+    TF_CHECK(!s.result.get().ok());
+}
+
 TF_TEST(tcp_checksum_zero_is_checked) {
     Bytes out;
     Peer::put(out, FrameType::chunk, {}, {'a', 'b', 'c'});

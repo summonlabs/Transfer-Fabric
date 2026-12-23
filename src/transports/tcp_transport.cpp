@@ -134,14 +134,22 @@ public:
             const int r = ::send(sock_, p + sent, step, 0);
             if (r > 0) { sent += static_cast<std::size_t>(r); continue; }
             if (r == 0 || WSAGetLastError() != WSAEWOULDBLOCK) return socket_error("send");
+            // Malformed data ends the connection here as well: a peer that sends
+            // without reading would fill the decoder for ever. Only the report
+            // about it still goes out.
+            if (!broken_.ok() && type != FrameType::error) return broken_;
             // The peer does not read. It may have stopped because it reports an
             // error, so what it sends is looked at as well.
-            const bool listen = frames_.empty();
+            const bool listen = frames_.empty() && broken_.ok();
             short ready = 0;
             if (Error e = wait(static_cast<short>(listen ? POLLWRNORM | POLLRDNORM : POLLWRNORM), ready); !e.ok()) return e;
             if (listen && (ready & ~POLLWRNORM) != 0) {
                 if (Error e = receive_some(); !e.ok()) return e;
                 for (const DecodedFrame& f : frames_) if (type_of(f) == FrameType::error) return peer_error(f);
+            } else if ((ready & POLLWRNORM) == 0) {
+                // It has closed its side. The poll reports that at once every
+                // time, so waiting for room would never reach the limit.
+                return socket_error("the peer closed the connection", WSAECONNRESET);
             }
         }
         return Error();

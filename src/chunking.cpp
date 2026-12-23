@@ -15,6 +15,10 @@ ChunkPlan ChunkPlan::build(const ChunkPlanInput& in) {
     if (in.alignment == 0) {
         throw TransferException(Error(ErrorCategory::invalid_request, "alignment must be > 0"));
     }
+    byte_count end = 0;
+    if (!checked_add(in.source_offset, in.total, end) || !checked_add(in.dest_offset, in.total, end)) {
+        throw TransferException(Error(ErrorCategory::invalid_request, "range overflows"));
+    }
     p.total_ = in.total;
     p.source_offset_ = in.source_offset;
     p.dest_offset_ = in.dest_offset;

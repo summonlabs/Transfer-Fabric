@@ -14,6 +14,7 @@
 #include <atomic>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 
 using namespace transfer_fabric;
 
@@ -71,6 +72,33 @@ TF_TEST(core_chunking_offsets) {
     byte_count sum=0;
     for (byte_count i=0;i<c.chunk_count();++i) { Chunk x; c.chunk_at(i,x); TF_CHECK(x.source_offset >= in.source_offset); TF_CHECK(x.dest_offset >= in.dest_offset); sum += x.length; }
     TF_EQ(sum, 100u);
+}
+
+TF_TEST(core_chunking_offset_overflow) {
+    ChunkPlanInput in; in.total=100; in.min_chunk=1; in.max_chunk=64; in.preferred_chunk=64; in.alignment=1;
+    auto refused = [&] {
+        try { ChunkPlan::build(in); } catch (const TransferException& e) { return e.category() == ErrorCategory::invalid_request; }
+        return false;
+    };
+    in.source_offset = ~byte_offset(0) - 50;
+    TF_CHECK(refused());
+    std::swap(in.source_offset, in.dest_offset);
+    TF_CHECK(refused());
+    in.dest_offset = ~byte_offset(0) - 100;   // ends exactly at the last offset
+    TF_EQ(ChunkPlan::build(in).chunk_count(), 2u);
+}
+
+// ---- Byte ranges ----------------------------------------------------
+TF_TEST(core_subrange_stays_inside) {
+    const ByteRange r{100, 50};
+    ByteRange out;
+    TF_CHECK(r.subrange(0, 50, out) && out == r);
+    TF_CHECK(r.subrange(10, 40, out) && out == (ByteRange{110, 40}));
+    TF_CHECK(r.subrange(50, 0, out) && out == (ByteRange{150, 0}));
+    TF_CHECK(!r.subrange(0, 51, out));
+    TF_CHECK(!r.subrange(0, 150, out));
+    TF_CHECK(!r.subrange(51, 0, out));
+    TF_CHECK(!r.subrange(100, 50, out));
 }
 
 // ---- State machine --------------------------------------------------
@@ -352,6 +380,23 @@ TF_TEST(core_zero_length_range_moves_nothing) {
     TransferHandle h2 = rt.submit(p, err);
     TF_CHECK(!err.ok());
     if (err.ok()) rt.wait(h2);
+    rt.shutdown();
+}
+
+// A remote endpoint has no size of its own. The runtime cannot move its bytes,
+// and must not report the transfer as a completed empty one.
+TF_TEST(core_remote_endpoint_is_not_an_empty_transfer) {
+    std::vector<std::uint8_t> v(4096, 0x11);
+    Runtime rt({});
+    EndpointHandle remote, local;
+    TF_REQUIRE(rt.register_endpoint(EndpointDescriptor::remote("127.0.0.1", 45634), remote).ok());
+    TF_REQUIRE(rt.register_endpoint(EndpointDescriptor::host_memory(v.data(), v.size()), local).ok());
+    TransferOptions o; o.source=remote; o.destination=local;
+    Error err;
+    TransferHandle h = rt.submit(o, err);
+    TF_CHECK(err.category == ErrorCategory::unsupported_path);
+    if (err.ok()) rt.wait(h);
+    TF_CHECK(!rt.plan(o).found);
     rt.shutdown();
 }
 

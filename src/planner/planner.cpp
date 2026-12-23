@@ -160,6 +160,13 @@ PlanResult DefaultRoutePlanner::plan(const PlannerInput& in) const {
         res.reason = "persistent destination not permitted by policy";
         return res;
     }
+    // Before the empty transfer: a remote endpoint has no size, so a transfer of
+    // its whole region would count as empty and complete without moving a byte.
+    if (!in.remote_available && (in.src.memory_domain == MemoryDomain::remote ||
+                                 in.dst.memory_domain == MemoryDomain::remote)) {
+        res.reason = "no remote transport";
+        return res;
+    }
     if (in.bytes == 0) {
         // Zero-byte transfer: a valid single direct leg with no work.
         Leg z;
