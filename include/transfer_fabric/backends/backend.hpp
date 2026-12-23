@@ -23,8 +23,8 @@ TF_API inline const char* tcp()   noexcept { return "tcp"; }
 
 // Everything a backend needs to perform one copy. For memory regions, src_ptr /
 // dst_ptr are resolved addresses; for storage regions the object handle plus
-// object offset are used. At most one side of a copy is "storage" for the
-// backends implemented here (host/cuda move memory; file moves storage).
+// object offset are used (host/cuda move memory; file moves storage, on one or
+// both sides).
 struct TF_API CopySpec {
     const void*  src_ptr{nullptr};
     void*        dst_ptr{nullptr};
@@ -66,6 +66,13 @@ public:
     // Synchronous copy.
     virtual Error copy(const CopySpec& spec) = 0;
 
+    // Makes what was copied into a storage object durable. The runtime calls it
+    // once per transfer, after the last chunk. Memory needs nothing.
+    virtual Error flush(std::uint64_t object) {
+        (void)object;
+        return Error();
+    }
+
     // Optional asynchronous copy. Default rejects; only backends that truly
     // support asynchrony override this.
     virtual bool supports_async() const noexcept { return false; }
@@ -86,6 +93,11 @@ class TF_API IStreamBackend {
 public:
     virtual ~IStreamBackend() = default;
     virtual Error create_stream(void*& stream) = 0;
+    // A stream for copies that involve the given device.
+    virtual Error create_stream_on(device_id_t device, void*& stream) {
+        (void)device;
+        return create_stream(stream);
+    }
     virtual void destroy_stream(void* stream) = 0;
     virtual Error async_copy(const CopySpec& spec, void* stream) = 0;
     virtual Error sync(void* stream) = 0;

@@ -68,6 +68,11 @@ private:
     byte_count tail_size_{0};
 };
 
+// Size of one staging buffer for chunks of `chunk` bytes in a transfer of `total`
+// bytes: one chunk, but not much more than the transfer itself (rounded up to a
+// power of two, so that small transfers can share cached buffers).
+TF_API byte_count staging_buffer_size(byte_count chunk, byte_count total) noexcept;
+
 // Helpers for tests and property checks.
 TF_API std::vector<Chunk> materialize_plan(const ChunkPlan& plan);
 

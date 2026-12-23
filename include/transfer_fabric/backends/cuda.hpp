@@ -14,6 +14,8 @@ namespace transfer_fabric {
 // overlap-capable copies through the IStreamBackend interface.
 class TF_API CudaBackend : public Backend, public IStreamBackend {
 public:
+    CudaBackend() = default;
+    ~CudaBackend() override;   // finishes copies nobody waited for
     std::string name() const override { return backend_name::cuda(); }
     CapabilitySet capabilities() const override;
     bool can_copy(const CopySpec& spec) const override;
@@ -25,6 +27,7 @@ public:
 
     // IStreamBackend
     Error create_stream(void*& stream) override;
+    Error create_stream_on(device_id_t device, void*& stream) override;
     void destroy_stream(void* stream) override;
     Error async_copy(const CopySpec& spec, void* stream) override;
     Error sync(void* stream) override;

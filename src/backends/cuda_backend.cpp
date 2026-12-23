@@ -2,6 +2,18 @@
 
 namespace transfer_fabric {
 
+namespace {
+// The device a copy works on: the destination's, or the source's when the
+// destination is host memory.
+int device_of(const CopySpec& spec) noexcept {
+    return static_cast<int>(spec.dst_domain == MemoryDomain::device ? spec.dst_device : spec.src_device);
+}
+} // namespace
+
+CudaBackend::~CudaBackend() {
+    for (auto& entry : active_) platform::cuda::stream_destroy(entry.second);
+}
+
 CapabilitySet CudaBackend::capabilities() const {
     CapabilitySet c;
     c.set(Capability::readable);
@@ -41,7 +53,7 @@ Error CudaBackend::submit(const CopySpec& spec, AsyncCopy& token) {
         return Error(ErrorCategory::unsupported_path, "cuda async can_copy=false");
     }
     void* stream = nullptr;
-    Error e = platform::cuda::stream_create(&stream);
+    Error e = platform::cuda::stream_create(&stream, device_of(spec));
     if (!e.ok()) return e;
     e = platform::cuda::async_copy(spec.src_ptr, spec.dst_ptr, spec.bytes,
                                    spec.src_domain, spec.dst_domain,
@@ -74,6 +86,9 @@ Error CudaBackend::wait(AsyncCopy& token) {
 
 Error CudaBackend::create_stream(void*& stream) {
     return platform::cuda::stream_create(&stream);
+}
+Error CudaBackend::create_stream_on(device_id_t device, void*& stream) {
+    return platform::cuda::stream_create(&stream, static_cast<int>(device));
 }
 void CudaBackend::destroy_stream(void* stream) {
     if (stream) platform::cuda::stream_destroy(stream);

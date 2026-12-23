@@ -39,6 +39,9 @@ Error FrameEncoder::encode(const FrameHeader& h, const void* payload,
     if (payload_len > Protocol::kMaxPayload) {
         return Error(ErrorCategory::invalid_request, "frame payload exceeds max");
     }
+    if (payload == nullptr && payload_len != 0) {
+        return Error(ErrorCategory::invalid_request, "frame payload missing");
+    }
     out.clear();
     out.resize(frame_layout::kHeaderSize + payload_len, 0);
     std::uint8_t* p = out.data();
@@ -100,7 +103,7 @@ std::optional<DecodedFrame> FrameDecoder::feed(const std::uint8_t* data, std::si
     if (payload_len) {
         const std::uint8_t* pl = p + frame_layout::kHeaderSize;
         std::uint32_t crc = Crc32c::compute(pl, payload_len);
-        if (f.header.payload_crc32c != 0 && crc != f.header.payload_crc32c) {
+        if (crc != f.header.payload_crc32c) {
             err = Error(ErrorCategory::integrity_failure, "frame payload CRC mismatch");
             return std::nullopt;
         }

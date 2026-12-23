@@ -13,7 +13,7 @@ option(TF_BUILD_TESTS "Build the test suite" ON)
 option(TF_BUILD_EXAMPLES "Build runnable examples" ON)
 option(TF_BUILD_BENCHMARKS "Build the benchmark suite" ON)
 option(TF_BUILD_CLI "Build the transfer-fabric CLI" ON)
-option(TF_ENABLE_SANITIZERS "Enable sanitizers where the toolchain supports them" OFF)
+option(TF_ENABLE_SANITIZERS "Build with AddressSanitizer (GCC and Clang: also UBSan)" OFF)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -58,6 +58,19 @@ else()
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Werror>)
 endif()
 
+if(TF_ENABLE_SANITIZERS)
+  if(MSVC)
+    # AddressSanitizer does not work together with the run-time checks of a
+    # Debug build and with incremental linking.
+    string(REGEX REPLACE "/RTC[1csu]+" "" CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/fsanitize=address>)
+    add_link_options(/INCREMENTAL:NO)
+  else()
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined>)
+    add_link_options(-fsanitize=address,undefined)
+  endif()
+endif()
+
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
   add_compile_definitions(TF_DEBUG)
 endif()
@@ -90,6 +103,9 @@ target_include_directories(transfer_fabric PUBLIC
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 
 target_compile_definitions(transfer_fabric PUBLIC TRANSFER_FABRIC_STATIC)
+# The public headers are C++20; a program that finds the installed package has to
+# be compiled as such as well.
+target_compile_features(transfer_fabric PUBLIC cxx_std_20)
 if(TF_ENABLE_CUDA)
   target_compile_definitions(transfer_fabric PUBLIC TF_CUDA_ENABLED)
   target_link_libraries(transfer_fabric PUBLIC CUDA::cudart_static)

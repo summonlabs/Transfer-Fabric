@@ -6,7 +6,7 @@ Transfer Fabric is layered so that planning, execution, and transport remain sep
 
 1. **Public API (`Runtime`)** — the facade. Registers endpoints, plans transfers, submits and waits, cancels, inspects, and exposes telemetry.
 2. **Planner** — computes a set of candidate routes over a domain graph, scores them with a benchmark-informed cost model, and returns the best route + all candidates.
-3. **Scheduler** — a bounded priority scheduler over a fixed worker pool. The default submit path is synchronous (correct, deadlock-free); the scheduler provides the async path.
+3. **Scheduler** — a bounded priority scheduler over a fixed worker pool. Every submitted transfer runs on a worker.
 4. **Executor** — walks a selected route chunk-by-chunk, using a bounded staging ring to pipeline chunks and CUDA streams to overlap host reads with device copies.
 5. **Backends** — host (memcpy), file/storage (Win32 I/O), shared-memory, and CUDA. Extensibility seams for HIP/Level Zero/Vulkan/RDMA.
 6. **Transports** — framed TCP used for distributed/remote transfer.
@@ -24,8 +24,9 @@ Staging is reserved before any byte moves; a failure before commit releases rese
 ## Thread model
 
 - The scheduler owns a fixed pool of worker threads. No busy spin, no hidden thread creation.
-- The default `submit` executes a transfer synchronously on the calling thread, which guarantees ordering and makes cancellation-cleanup deterministic.
-- The async path (`queue_transfer`) submits a driver task to the scheduler.
+- `submit` plans the transfer, reserves staging and queues it, then returns. It never waits for a transfer or a dependency.
+- A transfer with unfinished dependencies is kept aside. It is queued by the worker that completes the last of them, and fails when one of them does not complete.
+- `shutdown` refuses new transfers, waits until every accepted one has finished, and only then joins the workers.
 
 ## Deadlock-avoidance invariants
 

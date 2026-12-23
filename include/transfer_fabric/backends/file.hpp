@@ -14,7 +14,9 @@ public:
     std::string name() const override { return backend_name::file(); }
     CapabilitySet capabilities() const override;
     bool can_copy(const CopySpec& spec) const override;
+    // Copies do not flush: a transfer is flushed once, by flush().
     Error copy(const CopySpec& spec) override;
+    Error flush(std::uint64_t object) override;
 };
 
 } // namespace transfer_fabric

@@ -6,8 +6,14 @@ Scheduler::Scheduler(std::size_t workers, std::size_t max_queued)
     : max_queued_(max_queued ? max_queued : 1) {
     max_band_ = -1;
     workers_.reserve(workers);
-    for (std::size_t i = 0; i < workers; ++i)
-        workers_.emplace_back(&Scheduler::worker_loop, this, i);
+    try {
+        for (std::size_t i = 0; i < workers; ++i)
+            workers_.emplace_back(&Scheduler::worker_loop, this, i);
+    } catch (...) {
+        shutdown();   // the threads that did start have to be joined
+        throw;
+    }
+    worker_count_ = workers_.size();
 }
 
 Scheduler::~Scheduler() { shutdown(); }
@@ -16,17 +22,17 @@ void Scheduler::start() {
     // Workers are created in the constructor; they wait on the queue.
 }
 
-bool Scheduler::submit(Task task) {
+bool Scheduler::submit(Task task, bool admitted) {
     std::lock_guard<std::mutex> g(mu_);
     if (shutting_down_.load(std::memory_order_relaxed)) return false;
-    if (queue_depth_.load(std::memory_order_relaxed) >= max_queued_) return false;
+    if (!admitted && queue_depth_.load(std::memory_order_relaxed) >= max_queued_) return false;
     int band = static_cast<int>(task.priority);
     if (band < 0) band = 0;
     if (band >= kPriorityBands) band = kPriorityBands - 1;
     queues_[band].push_back(std::move(task));
     queue_depth_.fetch_add(1, std::memory_order_relaxed);
     if (band > max_band_) max_band_ = band;
-    cv_.notify_all();
+    cv_.notify_one();
     return true;
 }
 
@@ -60,23 +66,21 @@ void Scheduler::worker_loop(std::size_t) {
             }
             got = pop(t);
         }
-        if (got && t.body) t.body();
+        if (!got || !t.body) continue;
+        // A task reports its own failures. One that throws anyway must not take
+        // the worker, and with it the process, down.
+        try { t.body(); } catch (...) {}
     }
 }
 
 void Scheduler::shutdown() {
-    bool join = false;
     {
         std::lock_guard<std::mutex> g(mu_);
-        if (!shutting_down_.load(std::memory_order_relaxed)) {
-            shutting_down_.store(true, std::memory_order_relaxed);
-            join = true;
-        }
+        shutting_down_.store(true, std::memory_order_relaxed);
         cv_.notify_all();
     }
-    if (!join) {
-        return;
-    }
+    // A second caller waits here until the first one has joined the workers.
+    std::lock_guard<std::mutex> j(join_mu_);
     for (auto& w : workers_) {
         if (w.joinable()) w.join();
     }

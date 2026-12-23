@@ -4,4 +4,6 @@ The scheduler is bounded and priority-aware: a multi-level FIFO queue over a fix
 
 - No busy spin, no unbounded queues, no hidden thread explosion.
 - Workers are created once; `shutdown` drains pending tasks then joins all workers.
-- The default `submit` path is synchronous; the async path submits a transfer driver task.
+- `submit` is asynchronous: it queues a driver task and returns.
+- Transfers that wait for a dependency are not in the queue. They have the same bound (`max_queued_transfers`) of their own.
+- `TransferOptions::priority` decides the order; where it is `normal`, `TransferPolicy::queue_priority` does.

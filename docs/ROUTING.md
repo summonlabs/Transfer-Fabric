@@ -19,4 +19,6 @@ cost = fixed_setup + bytes/bandwidth + staging_penalty + hop_penalty + queue_pen
        + verification_penalty + retry_risk
 ```
 
-Bandwidths are calibrated defaults; a benchmark may feed measured values back into the model.
+Bandwidths are calibrated defaults; a benchmark may feed measured values back into the model. The built-in planner does not estimate the queue, verification and retry terms: they are 0.
+
+Only host memory (pageable or pinned) is used between source and destination, and only domains that the policy allows.

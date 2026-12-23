@@ -1,6 +1,8 @@
 #include "tf_test.hpp"
 #include "transfer_fabric/runtime.hpp"
+#include "transfer_fabric/platform/cuda.hpp"
 #include "transfer_fabric/platform/cuda_detect.hpp"
+#include "transfer_fabric/staging.hpp"
 #include <cuda_runtime.h>
 #include <vector>
 #include <cstring>
@@ -190,6 +192,110 @@ TF_TEST(cuda_staged_file_to_device) {
     for (int i=0;i<N;++i) { TF_CHECK(cudaFree(dev[i]) == cudaSuccess); DeleteFileA(paths[i].c_str()); }
     TF_CHECK(cudaGetLastError() == cudaSuccess);
 }
+
+// A transfer that breaks off in the middle of the overlapped pipeline gives its
+// buffers back, and the ones after it are not disturbed.
+TF_TEST(cuda_pipeline_recovers_after_a_failure) {
+    if (!cuda_available()) { TF_CHECK(true); return; }
+    const std::size_t n = 1u << 20;
+    std::vector<std::uint8_t> data(n), readback(n, 0);
+    for (std::size_t i=0;i<n;++i) data[i] = (std::uint8_t)((i*37+(i>>12)*11+3)>>1);
+    char dir[MAX_PATH + 1];
+    TF_REQUIRE(GetTempPathA(sizeof(dir), dir) != 0);
+    const std::string path = std::string(dir) + "tf_cuda_break_" + std::to_string(GetCurrentProcessId()) + ".bin";
+    auto store = [&](std::size_t size) {
+        HANDLE h = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        DWORD w = 0;
+        const bool ok = h != INVALID_HANDLE_VALUE && WriteFile(h, data.data(), (DWORD)size, &w, nullptr) && w == size && SetEndOfFile(h);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        return ok;
+    };
+    TF_REQUIRE(store(n));
+    void* dev = nullptr;
+    TF_REQUIRE(cudaMalloc(&dev, n) == cudaSuccess);
+    {
+        Runtime rt({});
+        EndpointHandle fe, de;
+        TF_REQUIRE(rt.register_endpoint(EndpointDescriptor::file_region(path, 0, n), fe).ok());
+        TF_REQUIRE(rt.register_endpoint(EndpointDescriptor::device_memory(g_device, dev, n), de).ok());
+        TransferOptions o; o.source=fe; o.destination=de;
+        o.policy.integrity_mode = VerificationMode::sha256;
+        o.policy.retry_limit = 1;
+        for (int round=0; round<20; ++round) {
+            TF_REQUIRE(store(n / 2 + 100));
+            Error e; TransferHandle h = rt.submit(o, e);
+            TF_REQUIRE(e.ok());
+            TF_CHECK(!rt.wait(h));
+            TF_EQ(rt.status(h).retries, 1u);
+            TF_EQ(rt.telemetry().staging_usage, 0u);
+            TF_REQUIRE(store(n));
+            TF_REQUIRE(cudaMemset(dev, 0, n) == cudaSuccess);
+            h = rt.submit(o, e);
+            TF_REQUIRE(e.ok());
+            TF_CHECK(rt.wait(h));
+            TF_REQUIRE(cudaMemcpy(readback.data(), dev, n, cudaMemcpyDeviceToHost) == cudaSuccess);
+            TF_CHECK(readback == data);
+        }
+        TF_CHECK(rt.telemetry().staging_pool_hit_rate > 0.9);   // the first two buffers serve all
+        rt.shutdown();
+    }
+    TF_CHECK(cudaFree(dev) == cudaSuccess);
+    DeleteFileA(path.c_str());
+}
 #endif
+
+// The runtime keeps the last failure of a thread until somebody asks for it. A
+// copy that works must not report what went wrong before it.
+TF_TEST(cuda_old_error_does_not_fail_a_copy) {
+    if (!cuda_available()) { TF_CHECK(true); return; }
+    std::vector<std::uint8_t> a(4096, 0x3C), b(4096, 0);
+    void* dev = nullptr;
+    TF_REQUIRE(cudaMalloc(&dev, a.size()) == cudaSuccess);
+    TF_CHECK(cudaSetDevice(9999) != cudaSuccess);
+    TF_CHECK(platform::cuda::device_copy(a.data(), dev, a.size(), MemoryDomain::host_pageable, MemoryDomain::device, 0, g_device).ok());
+    TF_CHECK(platform::cuda::device_copy(dev, b.data(), b.size(), MemoryDomain::device, MemoryDomain::host_pageable, g_device, 0).ok());
+    TF_CHECK(a == b);
+    // A copy that fails reports it and leaves nothing behind.
+    (void)cudaGetLastError();
+    TF_CHECK(!platform::cuda::device_copy(a.data(), dev, a.size(), MemoryDomain::host_pageable, MemoryDomain::device, 0, 9999).ok());
+    TF_CHECK(cudaGetLastError() == cudaSuccess);
+    TF_CHECK(cudaFree(dev) == cudaSuccess);
+}
+
+TF_TEST(cuda_endpoint_names_its_device) {
+    if (!cuda_available()) { TF_CHECK(true); return; }
+    std::vector<std::uint8_t> a(4096, 1);
+    void* dev = nullptr;
+    TF_REQUIRE(cudaMalloc(&dev, a.size()) == cudaSuccess);
+    {
+        Runtime rt({});
+        EndpointHandle he, de;
+        TF_REQUIRE(rt.register_endpoint(EndpointDescriptor::host_memory(a.data(), a.size()), he).ok());
+        // A device this machine does not have is not silently replaced by device 0.
+        Error e = rt.register_endpoint(EndpointDescriptor::device_memory(9999, dev, a.size()), de);
+        if (e.ok()) {
+            TransferOptions o; o.source=he; o.destination=de;
+            TransferHandle h = rt.submit(o, e);
+            if (e.ok()) TF_CHECK(!rt.wait(h));
+        }
+        rt.shutdown();
+    }
+    TF_CHECK(cudaFree(dev) == cudaSuccess);
+}
+
+TF_TEST(cuda_pinned_staging_only_with_a_device) {
+    PinnedAllocator off(false), on(true);
+    TF_CHECK(!off.actually_pinned());
+    TF_CHECK(on.actually_pinned() == cuda_available());
+    for (PinnedAllocator* p : {&off, &on}) {
+        void* m = p->alloc(4096);
+        TF_REQUIRE(m != nullptr);
+        cudaMemoryType kind = cudaMemoryTypeUnregistered;
+        cudaPointerAttributes at{};
+        if (cuda_available() && cudaPointerGetAttributes(&at, m) == cudaSuccess) kind = at.type;
+        TF_CHECK((kind == cudaMemoryTypeHost) == p->actually_pinned());
+        p->free(m, 4096);
+    }
+}
 
 TF_TEST_MAIN()

@@ -1,14 +1,15 @@
 #include "transfer_fabric/telemetry.hpp"
 
-#include <sstream>
 #include <cstdio>
+#include <locale>
+#include <sstream>
 
 namespace transfer_fabric {
 
 Telemetry::Telemetry() = default;
 
 void Telemetry::record_active_high_water() noexcept {
-    std::uint64_t a = active_.load(std::memory_order_acquire);
+    std::uint64_t a = active_bytes_.load(std::memory_order_acquire);
     std::uint64_t hw = active_hw_.load(std::memory_order_relaxed);
     while (hw < a) { if (active_hw_.compare_exchange_weak(hw, a)) break; }
 }
@@ -133,6 +134,8 @@ TelemetrySnapshot Telemetry::snapshot() const {
 
 std::string TelemetrySnapshot::to_json() const {
     std::ostringstream os;
+    os.imbue(std::locale::classic());   // a program's locale must not group digits in JSON
+    os.precision(15);
     bool first;
     os << '{';
     first = true;

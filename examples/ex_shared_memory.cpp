@@ -13,6 +13,7 @@ int main() {
   TransferOptions r; r.source=sh; r.destination=he2; Error e2;
   TransferHandle th = rt.submit(r, e2);
   bool rok = e2.ok() && rt.wait(th);
-  std::printf("shared memory host->shared->host: %s\n", (wok && rok && std::memcmp(src.data(), back.data(), sz)==0) ? "OK" : "FAIL");
-  rt.shutdown(); return (wok&&rok)?0:1;
+  const bool ok = wok && rok && std::memcmp(src.data(), back.data(), sz)==0;
+  std::printf("shared memory host->shared->host: %s\n", ok ? "OK" : "FAIL");
+  rt.shutdown(); return ok ? 0 : 1;
 }

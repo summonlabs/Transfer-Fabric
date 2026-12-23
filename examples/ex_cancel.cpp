@@ -9,5 +9,5 @@ int main() {
   // no-corruption semantic.
   Error ce = rt.cancel(h);
   std::printf("cancel-after-completion rejected=%d state=%s\n", !ce.ok(), to_string(rt.status(h).state));
-  rt.shutdown(); return done ? 0 : 1;
+  rt.shutdown(); return done && !ce.ok() ? 0 : 1;
 }

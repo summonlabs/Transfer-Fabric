@@ -3,23 +3,37 @@
 #include "transfer_fabric/platform/cuda_detect.hpp"
 #include "transfer_fabric/telemetry.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <string>
 #include <vector>
-#include <iostream>
 
 using namespace transfer_fabric;
 
-static void print_version() { std::printf("transfer-fabric %s\n", TRANSFER_FABRIC_VERSION); }
+#if defined(_WIN32)
+static const char* const kPlatform = "windows";
+#elif defined(__linux__)
+static const char* const kPlatform = "linux";
+#else
+static const char* const kPlatform = "other";
+#endif
+
+static int fail(const char* what, const std::string& why) {
+    std::fprintf(stderr, "transfer-fabric: %s: %s\n", what, why.c_str());
+    return 1;
+}
+
+static int cmd_version(bool) { std::printf("transfer-fabric %s\n", TRANSFER_FABRIC_VERSION); return 0; }
 
 static int cmd_info(bool json) {
     if (json) {
-        std::printf("{\"version\":\"%s\",\"platform\":\"windows\",\"cuda\":%s}\n",
-                    TRANSFER_FABRIC_VERSION, cuda_available() ? "true" : "false");
+        std::printf("{\"version\":\"%s\",\"platform\":\"%s\",\"cuda\":%s}\n",
+                    TRANSFER_FABRIC_VERSION, kPlatform, cuda_available() ? "true" : "false");
     } else {
         std::printf("Transfer Fabric %s\n", TRANSFER_FABRIC_VERSION);
-        std::printf("platform: windows\n");
+        std::printf("platform: %s\n", kPlatform);
         std::printf("cuda: %s\n", cuda_available() ? "available" : "unavailable");
         std::printf("devices: %d\n", platform::cuda::device_count());
     }
@@ -34,7 +48,6 @@ static int cmd_backends(bool json) {
         for (size_t i=0;i<b.size();++i) { if(i) std::printf(","); std::printf("\"%s\"", b[i].c_str()); }
         std::printf("]}\n");
     } else { for (auto& x : b) std::printf("  %s\n", x.c_str()); }
-    rt.shutdown();
     return 0;
 }
 
@@ -50,6 +63,7 @@ static int cmd_devices(bool json) {
         }
         std::printf("]}\n");
     } else {
+        if (devs.empty()) std::printf("no CUDA device\n");
         for (auto& d : devs)
             std::printf("  [%d] %s (%llu bytes, compute %d.%d)\n", d.ordinal, d.name.c_str(),
                         (unsigned long long)d.vram_bytes, d.compute_major, d.compute_minor);
@@ -58,12 +72,19 @@ static int cmd_devices(bool json) {
 }
 
 static int cmd_domains(bool json) {
-    const char* names[] = {"unknown","host_pageable","host_pinned","device","shared","storage","remote","mmap"};
-    if (json) { std::printf("{\"domains\":["); for (int i=1;i<8;++i){ if(i>1) std::printf(","); std::printf("\"%s\"", names[i]); } std::printf("]}\n"); }
-    else { for (int i=1;i<8;++i) std::printf("  %s\n", names[i]); }
+    const char* names[] = {"host_pageable","host_pinned","device","shared","storage","remote","mmap"};
+    bool first = true;
+    if (json) std::printf("{\"domains\":[");
+    for (const char* n : names) {
+        if (json) std::printf("%s\"%s\"", first ? "" : ",", n);
+        else std::printf("  %s\n", n);
+        first = false;
+    }
+    if (json) std::printf("]}\n");
     return 0;
 }
 
+// The counters of a runtime of this process: they show what is counted.
 static int cmd_stats(bool json) {
     Runtime rt({});
     TelemetrySnapshot s = rt.telemetry();
@@ -71,101 +92,122 @@ static int cmd_stats(bool json) {
     else std::printf("transfers created=%llu completed=%llu bytes_moved=%llu\n",
                      (unsigned long long)s.transfers_created, (unsigned long long)s.transfers_completed,
                      (unsigned long long)s.bytes_moved);
-    rt.shutdown();
     return 0;
 }
 
-static int cmd_plan(int argc, char** argv) { (void)argc; (void)argv;
-    const std::size_t sz = 1u << 20;
-    std::vector<std::uint8_t> a(sz), b(sz,0);
-    Runtime rt({});
-    EndpointHandle se, de;
-    if (!rt.register_endpoint(EndpointDescriptor::host_memory(a.data(), sz), se).ok() ||
-        !rt.register_endpoint(EndpointDescriptor::host_memory(b.data(), sz), de).ok()) return 1;
-    PlanResult pr = rt.plan(se, de, sz, TransferPolicy{});
-    if (!pr.found) { rt.shutdown(); return 1; }
+// Two host regions registered with a runtime.
+struct HostPair {
+    std::vector<std::uint8_t> a, b;
+    Runtime rt{Runtime::Config{}};
+    EndpointHandle src, dst;
+    Error error;
+    explicit HostPair(std::size_t size) : a(size), b(size, 0) {
+        for (std::size_t i = 0; i < size; ++i) a[i] = static_cast<std::uint8_t>(i * 7 & 0xFF);
+        error = rt.register_endpoint(EndpointDescriptor::host_memory(a.data(), size), src);
+        if (error.ok()) error = rt.register_endpoint(EndpointDescriptor::host_memory(b.data(), size), dst);
+    }
+    ~HostPair() { rt.shutdown(); }   // before the regions go away
+    // Moves a to b. Returns whether the bytes have arrived.
+    bool move(VerificationMode mode, TransferHandle& h) {
+        if (!error.ok()) return false;
+        TransferOptions opts;
+        opts.source = src;
+        opts.destination = dst;
+        opts.policy.integrity_mode = mode;
+        h = rt.submit(opts, error);
+        if (!error.ok()) return false;
+        if (!rt.wait(h)) { error = rt.status(h).error; return false; }
+        if (std::memcmp(a.data(), b.data(), a.size()) != 0) { error = Error(ErrorCategory::integrity_failure, "content differs"); return false; }
+        return true;
+    }
+};
+
+static int cmd_plan(bool) {
+    HostPair p(1u << 20);
+    if (!p.error.ok()) return fail("plan", p.error.message);
+    PlanResult pr = p.rt.plan(p.src, p.dst, p.a.size(), TransferPolicy{});
+    if (!pr.found) return fail("plan", pr.reason);
     std::printf("best route: %s (class=%s hops=%llu cost=%.3f)\n", pr.best.description.c_str(),
                 to_string(pr.best.route_class), (unsigned long long)pr.best.hop_count, pr.best.cost.total);
     std::printf("candidates: %zu\n", pr.candidates.size());
     for (auto& r : pr.candidates) std::printf("  - %s cost=%.3f\n", r.description.c_str(), r.cost.total);
-    rt.shutdown();
     return 0;
 }
 
-static int cmd_transfer(int argc, char** argv) { (void)argc; (void)argv;
-    const std::size_t sz = 1u << 20;
-    std::vector<std::uint8_t> a(sz), b(sz,0);
-    for (size_t i=0;i<sz;++i) a[i]=(std::uint8_t)(i&0xFF);
-    Runtime rt({});
-    EndpointHandle se, de;
-    if (!rt.register_endpoint(EndpointDescriptor::host_memory(a.data(), sz), se).ok() ||
-        !rt.register_endpoint(EndpointDescriptor::host_memory(b.data(), sz), de).ok()) return 1;
-    TransferOptions opts; opts.source=se; opts.destination=de;
-    opts.policy.integrity_mode = VerificationMode::crc32c;
-    Error err; TransferHandle h = rt.submit(opts, err);
-    if (!err.ok()) { std::printf("transfer failed: %s\n", err.message.c_str()); return 1; }
-    bool done = rt.wait(h);
-    auto st = rt.status(h);
-    std::printf("transfer complete=%d state=%s bytes=%llu verified=%llu\n", done, to_string(st.state),
+static int cmd_transfer(bool) {
+    HostPair p(1u << 20);
+    TransferHandle h;
+    if (!p.move(VerificationMode::crc32c, h)) return fail("transfer", p.error.message);
+    auto st = p.rt.status(h);
+    std::printf("transfer complete=1 state=%s bytes=%llu verified=%llu\n", to_string(st.state),
                 (unsigned long long)st.bytes_completed, (unsigned long long)st.bytes_verified);
-    rt.shutdown();
-    return done ? 0 : 1;
+    return 0;
 }
 
-static int cmd_selftest() {
-    Runtime rt({});
-    const std::size_t sz = 1u << 16;
-    std::vector<std::uint8_t> a(sz), b(sz,0);
-    for (size_t i=0;i<sz;++i) a[i]=(std::uint8_t)(i*7&0xFF);
-    EndpointHandle se, de;
-    if (!rt.register_endpoint(EndpointDescriptor::host_memory(a.data(), sz), se).ok() ||
-        !rt.register_endpoint(EndpointDescriptor::host_memory(b.data(), sz), de).ok()) return 1;
-    TransferOptions opts; opts.source=se; opts.destination=de;
-    opts.policy.integrity_mode = VerificationMode::sha256;
-    Error err; TransferHandle h = rt.submit(opts, err);
-    bool ok = err.ok() && rt.wait(h) && (std::memcmp(a.data(), b.data(), sz)==0);
-    rt.shutdown();
+static int cmd_selftest(bool) {
+    HostPair p(1u << 16);
+    TransferHandle h;
+    const bool ok = p.move(VerificationMode::sha256, h);
     std::printf("selftest: %s\n", ok ? "PASS" : "FAIL");
-    return ok ? 0 : 1;
+    return ok ? 0 : fail("selftest", p.error.message);
 }
 
-static int cmd_benchmark() {
-    Runtime rt({});
-    const std::size_t sz = 64u << 20;
-    std::vector<std::uint8_t> a(sz), b(sz,0);
-    for (size_t i=0;i<sz;++i) a[i]=(std::uint8_t)(i&0xFF);
-    EndpointHandle se, de;
-    rt.register_endpoint(EndpointDescriptor::host_memory(a.data(), sz), se);
-    rt.register_endpoint(EndpointDescriptor::host_memory(b.data(), sz), de);
-    TransferOptions opts; opts.source=se; opts.destination=de;
-    Error err; TransferHandle h = rt.submit(opts, err);
-    if (!err.ok()) return 1;
-    bool done = rt.wait(h);
-    auto s = rt.telemetry();
-    double secs = (double)s.execution_time_ns / 1e9;
-    double gbps = secs>0 ? ((double)sz/1e9)/secs : 0;
-    std::printf("host->host %zu bytes in %.5f s = %.3f GiB/s\n", sz, secs, gbps);
-    rt.shutdown();
-    return done ? 0 : 1;
+static int cmd_benchmark(bool) {
+    HostPair p(64u << 20);
+    TransferHandle h;
+    if (!p.move(VerificationMode::none, h)) return fail("benchmark", p.error.message);
+    const double secs = static_cast<double>(p.rt.telemetry().execution_time_ns) / 1e9;
+    const double rate = secs > 0 ? static_cast<double>(p.a.size()) / (1024.0 * 1024.0 * 1024.0) / secs : 0;
+    std::printf("host->host %zu bytes in %.5f s = %.3f GiB/s\n", p.a.size(), secs, rate);
+    return 0;
+}
+
+struct Command {
+    const char* name;
+    int (*run)(bool json);
+    bool json;          // has a JSON form
+    const char* what;
+};
+static const Command kCommands[] = {
+    {"info",      cmd_info,      true,  "version, platform and CUDA state"},
+    {"backends",  cmd_backends,  true,  "backends of this build on this machine"},
+    {"devices",   cmd_devices,   true,  "CUDA devices"},
+    {"domains",   cmd_domains,   true,  "memory domains"},
+    {"stats",     cmd_stats,     true,  "telemetry counters of a new runtime"},
+    {"plan",      cmd_plan,      false, "routes for a 1 MiB host to host transfer"},
+    {"transfer",  cmd_transfer,  false, "runs a verified 1 MiB host to host transfer"},
+    {"selftest",  cmd_selftest,  false, "runs a transfer and compares the content"},
+    {"benchmark", cmd_benchmark, false, "host to host throughput"},
+    {"version",   cmd_version,   false, "version"},
+};
+
+static void usage(std::FILE* out) {
+    std::fprintf(out, "usage: transfer-fabric <command> [--json]\n\ncommands:\n");
+    for (const Command& c : kCommands)
+        std::fprintf(out, "  %-10s %s%s\n", c.name, c.what, c.json ? " (--json)" : "");
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { print_version(); return 0; }
-    bool json = false;
+    if (argc < 2) return cmd_version(false);
     std::string cmd = argv[1];
-    for (int i=2;i<argc;++i) if (std::string(argv[i])=="--json") json=true;
-    if (cmd=="info") return cmd_info(json);
-    if (cmd=="backends") return cmd_backends(json);
-    if (cmd=="devices") return cmd_devices(json);
-    if (cmd=="domains") return cmd_domains(json);
-    if (cmd=="stats") return cmd_stats(json);
-    if (cmd=="plan") return cmd_plan(argc, argv);
-    if (cmd=="transfer") return cmd_transfer(argc, argv);
-    if (cmd=="selftest") return cmd_selftest();
-    if (cmd=="benchmark") return cmd_benchmark();
-    if (cmd=="batch") { std::printf("batch: not implemented in CLI\n"); return 0; }
-    if (cmd=="inspect" || cmd=="cancel") { std::printf("inspect/cancel: query through Runtime API\n"); return 0; }
-    if (cmd=="paths") { std::printf("paths: see ROUTING.md\n"); return 0; }
-    print_version();
-    return 0;
+    if (cmd == "help" || cmd == "--help" || cmd == "-h") { usage(stdout); return 0; }
+    if (cmd == "--version") cmd = "version";
+    const Command* found = nullptr;
+    for (const Command& c : kCommands) if (cmd == c.name) found = &c;
+    if (!found) {
+        std::fprintf(stderr, "transfer-fabric: unknown command '%s'\n", cmd.c_str());
+        usage(stderr);
+        return 2;
+    }
+    bool json = false;
+    for (int i = 2; i < argc; ++i) {
+        if (found->json && std::string(argv[i]) == "--json") { json = true; continue; }
+        std::fprintf(stderr, "transfer-fabric: %s does not take '%s'\n", found->name, argv[i]);
+        return 2;
+    }
+    try {
+        return found->run(json);
+    } catch (const std::exception& e) {
+        return fail(found->name, e.what());
+    }
 }

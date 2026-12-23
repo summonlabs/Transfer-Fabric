@@ -54,7 +54,7 @@ struct TF_API TransferOptions {
     QosClass       qos{QosClass::best_effort};
 
     // Identity / authority.
-    std::string    name_space;    // namespace for policy/accounting isolation
+    std::string    name_space;    // label, returned by inspect(); not an access check
     std::string    principal;     // owner/principal string, optional
 
     // Optional explicit id (for deterministic tests). Zero => generate.
@@ -62,6 +62,8 @@ struct TF_API TransferOptions {
 
     // Batching / dependencies.
     BatchHandle    batch{};
+    // The transfer runs after all of these have completed, and fails if one of
+    // them does not.
     std::vector<TransferId> dependencies{};
 
     // Deadline metadata (informational; surfaced to backends if a backend models one).

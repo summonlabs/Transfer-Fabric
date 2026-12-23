@@ -1,28 +1,28 @@
 #include "example_util.hpp"
-#include <windows.h>
-#include <vector>
-static const char* P = "C:\\Temp\\tf_example_file.bin";
 int main() {
   const std::size_t sz = 1u<<16; std::vector<std::uint8_t> data(sz);
   for (size_t i=0;i<sz;++i) data[i]=(std::uint8_t)(i*3&0xFF);
-  { HANDLE h=CreateFileA(P, GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr); DWORD w=0; WriteFile(h,data.data(),(DWORD)sz,&w,nullptr); CloseHandle(h); }
+  TempFile in("in.bin"), out("out.bin");
+  // A destination file has to exist as well: the runtime does not create it.
+  if (!in.write(data) || !out.write(std::vector<std::uint8_t>(sz, 0))) { std::printf("cannot write the example files\n"); return 1; }
   Runtime rt({}); std::vector<std::uint8_t> buf(sz,0);
   EndpointHandle fe, he;
-  rt.register_endpoint(EndpointDescriptor::file_region(P, 0, sz), fe);
-  rt.register_endpoint(EndpointDescriptor::host_memory(buf.data(), sz), he);
-  TransferOptions o; o.source=fe; o.destination=he; Error e; TransferHandle t = rt.submit(o, e);
-  std::printf("file->host %s\n", (e.ok() && rt.wait(t) && std::memcmp(data.data(), buf.data(), sz)==0) ? "OK" : "FAIL");
-  // host->file
-  std::vector<std::uint8_t> src(sz), pre(sz,0);
+  if (!rt.register_endpoint(EndpointDescriptor::file_region(in.path(), 0, sz), fe).ok()) return 1;
+  if (!rt.register_endpoint(EndpointDescriptor::host_memory(buf.data(), sz), he).ok()) return 1;
+  TransferOptions o; o.source=fe; o.destination=he;
+  const bool read_ok = run_transfer_and_wait(rt, o) && data == buf;
+  std::printf("file->host %s\n", read_ok ? "OK" : "FAIL");
+  // host->file, and back again once the first transfer has completed
+  std::vector<std::uint8_t> src(sz), back(sz,0);
   for (size_t i=0;i<sz;++i) src[i]=(std::uint8_t)(i&0xFF);
-  { HANDLE h=CreateFileA(P, GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr); DWORD w=0; WriteFile(h,pre.data(),(DWORD)sz,&w,nullptr); CloseHandle(h); }
-  EndpointHandle he3, fe3;
-  rt.register_endpoint(EndpointDescriptor::host_memory(src.data(), sz), he3);
-  rt.register_endpoint(EndpointDescriptor::file_region(P, 0, sz), fe3);
-  TransferOptions w; w.source=he3; w.destination=fe3; TransferHandle t3 = rt.submit(w, e);
-  std::vector<std::uint8_t> back(sz,0); EndpointHandle he4;
-  rt.register_endpoint(EndpointDescriptor::host_memory(back.data(), sz), he4);
-  TransferOptions rr; rr.source=fe3; rr.destination=he4; TransferHandle t4 = rt.submit(rr, e);
-  std::printf("host->file->host %s\n", (e.ok() && rt.wait(t3) && rt.wait(t4) && std::memcmp(src.data(), back.data(), sz)==0) ? "OK" : "FAIL");
-  rt.shutdown(); return 0;
+  EndpointHandle he3, fe3, he4;
+  if (!rt.register_endpoint(EndpointDescriptor::host_memory(src.data(), sz), he3).ok()) return 1;
+  if (!rt.register_endpoint(EndpointDescriptor::file_region(out.path(), 0, sz), fe3).ok()) return 1;
+  if (!rt.register_endpoint(EndpointDescriptor::host_memory(back.data(), sz), he4).ok()) return 1;
+  TransferOptions w; w.source=he3; w.destination=fe3;
+  Error e; TransferHandle t3 = rt.submit(w, e);
+  TransferOptions rr; rr.source=fe3; rr.destination=he4; rr.dependencies.push_back(t3.id);
+  const bool round_ok = e.ok() && run_transfer_and_wait(rt, rr) && src == back;
+  std::printf("host->file->host %s\n", round_ok ? "OK" : "FAIL");
+  rt.shutdown(); return read_ok && round_ok ? 0 : 1;
 }

@@ -7,6 +7,8 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "transfer_fabric/chunking.hpp"
+
 namespace transfer_fabric {
 
 // ---------------------------------------------------------------------------
@@ -167,6 +169,8 @@ PlanResult DefaultRoutePlanner::plan(const PlannerInput& in) const {
         z.dest_domain = in.dst.memory_domain;
         z.backend = backend_name::host();
         z.caps = in.src.capabilities;
+        z.preferred_chunk = in.policy.preferred_chunk_size;
+        z.max_chunk = in.policy.max_chunk_size;
         z.direct = true;
         res.found = true;
         res.best.legs = {z};
@@ -208,6 +212,8 @@ PlanResult DefaultRoutePlanner::plan(const PlannerInput& in) const {
             L.dest_domain = goal;
             L.backend = backend;
             L.caps = in.src.capabilities;
+            L.preferred_chunk = in.policy.preferred_chunk_size;
+            L.max_chunk = in.policy.max_chunk_size;
             L.direct = true;
             if (backend == backend_name::cuda()) L.estimated_bandwidth = 3.0e10;
             else if (backend == backend_name::file()) L.estimated_bandwidth = 2.0e9;
@@ -233,6 +239,17 @@ PlanResult DefaultRoutePlanner::plan(const PlannerInput& in) const {
         res.candidates = std::move(candidates);
         return res;
     }
+
+    // What one staging step holds: `pipeline_depth` buffers of one chunk each.
+    const byte_count chunk = std::clamp<byte_count>(in.policy.preferred_chunk_size,
+        std::min<byte_count>(4096, in.policy.max_chunk_size), in.policy.max_chunk_size);
+    byte_count step_staging = 0;
+    if (!checked_mul(staging_buffer_size(chunk, in.bytes),
+                     static_cast<byte_count>(in.pipeline_depth ? in.pipeline_depth : 1), step_staging)) {
+        step_staging = ~byte_count(0);
+    }
+    bool staging_too_small = false;
+
     std::vector<MemoryDomain> path{start};
     std::unordered_set<MemoryDomain> visited{start};
 
@@ -241,13 +258,10 @@ PlanResult DefaultRoutePlanner::plan(const PlannerInput& in) const {
         if (cur == goal && path.size() > 1) {
             // Build a route from the path.
             Route r;
-            byte_count est_chunk = in.policy.preferred_chunk_size;
             bool direct_ok = (path.size() == 2);
             r.route_class = direct_ok ? RouteClass::direct : RouteClass::staged;
             bool remote = false;
-            byte_count staging_req = 0;
             bool feasible = true;
-            std::size_t staging_nodes = 0;
             for (std::size_t i = 0; i + 1 < path.size(); ++i) {
                 MemoryDomain a = path[i], b = path[i+1];
                 // find the edge/reverse edge
@@ -267,6 +281,8 @@ PlanResult DefaultRoutePlanner::plan(const PlannerInput& in) const {
                 L.backend = ed->backend;
                 L.estimated_bandwidth = ed->bw;
                 L.fixed_setup = ed->setup;
+                L.preferred_chunk = in.policy.preferred_chunk_size;
+                L.max_chunk = in.policy.max_chunk_size;
                 if (a == in.src.memory_domain) {
                     L.caps = in.src.capabilities;
                     if (!in.src.capabilities.has(Capability::readable)) { feasible = false; break; }
@@ -281,26 +297,18 @@ PlanResult DefaultRoutePlanner::plan(const PlannerInput& in) const {
                 L.staged = src_staging || dst_staging;
                 L.direct = L.staged ? false : true;
                 r.legs.push_back(L);
-                if (dst_staging && b != goal) {
-                    ++staging_nodes;
-                    staging_req += est_chunk > 0 ? est_chunk : 4096;
-                }
-                if (src_staging && a != start) { ++staging_nodes; }
             }
             if (!feasible) return;
-            // host_pageable staging requires the pageable pool; host_pinned requires pinned.
-            byte_count pageable_need = 0, pinned_need = 0;
-            for (std::size_t i = 0; i + 1 < path.size(); ++i) {
-                MemoryDomain a = path[i], b = path[i+1];
-                if (b != goal && b == MemoryDomain::host_pinned) pinned_need += est_chunk;
-                if (b != goal && b == MemoryDomain::host_pageable) pageable_need += est_chunk;
-                if (a != start && a == MemoryDomain::host_pinned) pinned_need += est_chunk;
-                if (a != start && a == MemoryDomain::host_pageable) pageable_need += est_chunk;
+            // host_pageable staging requires the pageable pool; host_pinned requires
+            // pinned. A domain occurs at most once on a path.
+            byte_count staging_req = 0;
+            bool fits = true;
+            for (std::size_t i = 1; i + 1 < path.size(); ++i) {
+                const byte_count pool = path[i] == MemoryDomain::host_pinned ? in.pinned_staging_capacity
+                                                                             : in.host_staging_capacity;
+                fits = fits && step_staging <= pool && checked_add(staging_req, step_staging, staging_req);
             }
-            // x2 double-buffer
-            pageable_need *= 2; pinned_need *= 2;
-            if (pinned_need > in.pinned_staging_capacity ||
-                pageable_need > in.host_staging_capacity) return;
+            if (!fits) { staging_too_small = true; return; }
 
             if (in.policy.require_staging && r.route_class != RouteClass::staged) return;
             if (!in.policy.allow_staging && r.route_class == RouteClass::staged) return;
@@ -322,6 +330,9 @@ PlanResult DefaultRoutePlanner::plan(const PlannerInput& in) const {
             else if (e.b == cur) nxt = e.a;
             else continue;
             if (visited.count(nxt)) continue;
+            // A step in between is staging, and the runtime stages in host memory
+            // only. It has to be a domain that the policy allows as well.
+            if (nxt != goal && (!is_staging_domain(nxt) || !in.policy.domain_allowed(nxt))) continue;
             if (!feasible_edge(e, in)) continue;
             visited.insert(nxt);
             path.push_back(nxt);
@@ -331,6 +342,16 @@ PlanResult DefaultRoutePlanner::plan(const PlannerInput& in) const {
         }
     };
     dfs(start);
+
+    // Of the staged routes, those that need more staging than the policy grants a
+    // transfer are no choice where another route keeps to the limit. If none does,
+    // the transfer is refused when it reserves its staging.
+    auto within_limit = [&](const Route& r) { return r.staging_bytes <= in.policy.max_staging_bytes; };
+    if (std::any_of(candidates.begin(), candidates.end(), within_limit)) {
+        candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
+                                        [&](const Route& r) { return !within_limit(r); }),
+                         candidates.end());
+    }
 
     // Rank by cost. If prefer_direct and a direct route exists and is feasible,
     // prefer it unless a staged route is strictly cheaper in a meaningful way.
@@ -351,7 +372,8 @@ PlanResult DefaultRoutePlanner::plan(const PlannerInput& in) const {
     }
 
     if (candidates.empty()) {
-        res.reason = "no feasible route";
+        res.reason = staging_too_small ? "staging does not fit the pool"
+                                       : "no feasible route";
         return res;
     }
     res.found = true;

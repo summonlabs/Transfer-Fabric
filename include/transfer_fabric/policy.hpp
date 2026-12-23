@@ -26,10 +26,12 @@ struct TF_API RouteWeights {
     double concurrency{0.2};
 };
 
-// How cancellation is handled once work has begun.
+// How cancellation is handled once work has begun. No backend can interrupt a
+// copy that was handed to the device or the system, so `forced` stops at the
+// same point as `cooperative`: before the next chunk.
 enum class TF_API CancellationBehavior : std::uint8_t {
     cooperative,  // let an in-flight leg finish, then stop (preferred)
-    forced,       // attempt to interrupt in-flight work
+    forced,
 };
 
 TF_API inline const char* to_string(CancellationBehavior b) noexcept {
@@ -56,19 +58,19 @@ public:
     byte_count max_staging_bytes{1u << 30};
 
     // --- chunking ---
-    byte_count preferred_chunk_size{64u * 1024u};
+    byte_count preferred_chunk_size{64u * 1024u};   // 0 == the runtime's default_chunk_size
     byte_count max_chunk_size{256u * 1024u * 1024u};
 
     // --- integrity ---
     VerificationMode integrity_mode{VerificationMode::none};
-    bool per_chunk_integrity{false};
+    bool per_chunk_integrity{false};      // verify each chunk before the next one is copied
 
     // --- retry ---
-    std::uint32_t retry_limit{3};
+    std::uint32_t retry_limit{3};         // repeats of one chunk copy after a retryable failure
 
     // --- scheduling ---
-    std::uint32_t queue_priority{4};      // 0..8, higher = more important
-    std::uint32_t concurrency_limit{0};   // 0 == runtime default / unbounded
+    std::uint32_t queue_priority{4};      // 0..9, higher first; used where TransferOptions::priority is `normal`
+    std::uint32_t concurrency_limit{0};   // information only; Runtime::Config::max_active_transfers is the limit
 
     // --- allowlists ---
     std::vector<std::string> backend_allowlist;   // empty == allow all known

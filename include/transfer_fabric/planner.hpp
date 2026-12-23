@@ -23,6 +23,8 @@ struct TF_API PlannerInput {
     // need more staging than is available rather than silently overallocating.
     byte_count host_staging_capacity{0};
     byte_count pinned_staging_capacity{0};
+    // Staging buffers a transfer holds per staging step.
+    std::size_t pipeline_depth{2};
 
     // Whether a remote transport is present (for remote transfers).
     bool remote_available{false};

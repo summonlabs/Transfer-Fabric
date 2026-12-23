@@ -31,7 +31,7 @@ Error async_copy(const void*, void*, byte_count, MemoryDomain, MemoryDomain, int
     return no_backend();
 }
 
-Error stream_create(void** stream) noexcept {
+Error stream_create(void** stream, int) noexcept {
     if (stream != nullptr) {
         *stream = nullptr;
     }

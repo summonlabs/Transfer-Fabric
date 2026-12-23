@@ -7,7 +7,8 @@ int main() {
   EndpointHandle se,de; rt.register_endpoint(EndpointDescriptor::host_memory(a.data(), sz), se);
   rt.register_endpoint(EndpointDescriptor::host_memory(b.data(), sz), de);
   TransferOptions o; o.source=se; o.destination=de; o.policy.integrity_mode=VerificationMode::sha256;
-  Error e; TransferHandle t=rt.submit(o,e);
-  std::printf("transfer with sha256 verification: %s (%llu verified)\n", (e.ok()&&rt.wait(t))?"OK":"FAIL", (unsigned long long)rt.status(t).bytes_verified);
-  rt.shutdown(); return 0;
+  TransferHandle t;
+  const bool ok = run_transfer_and_wait(rt, o, &t) && rt.status(t).bytes_verified == sz && a == b;
+  std::printf("transfer with sha256 verification: %s (%llu verified)\n", ok?"OK":"FAIL", (unsigned long long)rt.status(t).bytes_verified);
+  rt.shutdown(); return ok ? 0 : 1;
 }

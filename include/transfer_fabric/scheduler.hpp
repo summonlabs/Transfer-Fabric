@@ -34,11 +34,15 @@ public:
     Scheduler& operator=(const Scheduler&) = delete;
 
     void start();
-    // Returns false if the scheduler is shutting down or the queue is full.
-    bool submit(Task task);
+    // Returns false if the scheduler is shutting down or the queue is full. The
+    // queue limit does not apply to a task that was `admitted` earlier and only
+    // now became ready to run.
+    bool submit(Task task, bool admitted = false);
+    // Runs what is queued, then joins the workers. Every caller returns only
+    // when the workers are gone. Not to be called from a task.
     void shutdown();
 
-    std::size_t worker_count() const noexcept { return workers_.size(); }
+    std::size_t worker_count() const noexcept { return worker_count_; }
     std::size_t queue_depth() const noexcept { return queue_depth_.load(std::memory_order_relaxed); }
     std::size_t max_queued() const noexcept { return max_queued_; }
     bool is_shutting_down() const noexcept { return shutting_down_.load(std::memory_order_relaxed); }
@@ -57,7 +61,9 @@ private:
     std::deque<Task> queues_[kPriorityBands];
     int max_band_{0};
 
-    std::vector<std::thread> workers_;
+    std::size_t worker_count_{0};
+    std::mutex join_mu_;
+    std::vector<std::thread> workers_;   // guarded by join_mu_ after construction
 };
 
 } // namespace transfer_fabric

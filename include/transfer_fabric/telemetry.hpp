@@ -40,7 +40,7 @@ struct TF_API TelemetrySnapshot {
     // gauges / high-water
     std::uint64_t queue_depth{0};
     std::uint64_t queue_high_water{0};
-    std::uint64_t active_byte_high_water{0};
+    std::uint64_t active_byte_high_water{0};   // most bytes of transfers running at one time
     std::uint64_t staging_usage{0};
     std::uint64_t staging_high_water{0};
     double        staging_pool_hit_rate{0.0};
@@ -83,8 +83,15 @@ public:
     void transfer_created() noexcept { created_.fetch_add(1, std::memory_order_relaxed); }
     void transfer_planned() noexcept { planned_.fetch_add(1, std::memory_order_relaxed); }
     void transfer_queued() noexcept { queued_.fetch_add(1, std::memory_order_relaxed); }
-    void transfer_started() noexcept { active_.fetch_add(1, std::memory_order_relaxed); record_active_high_water(); }
-    void transfer_done() noexcept { active_.fetch_sub(1, std::memory_order_relaxed); }
+    void transfer_started(byte_count bytes = 0) noexcept {
+        active_.fetch_add(1, std::memory_order_relaxed);
+        active_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+        record_active_high_water();
+    }
+    void transfer_done(byte_count bytes = 0) noexcept {
+        active_.fetch_sub(1, std::memory_order_relaxed);
+        active_bytes_.fetch_sub(bytes, std::memory_order_relaxed);
+    }
     void transfer_completed() noexcept { completed_.fetch_add(1, std::memory_order_relaxed); }
     void transfer_failed() noexcept { failed_.fetch_add(1, std::memory_order_relaxed); }
     void transfer_cancelled() noexcept { cancelled_.fetch_add(1, std::memory_order_relaxed); }
@@ -140,7 +147,7 @@ private:
     std::atomic<std::uint64_t> failed_{0}, cancelled_{0}, retried_{0};
     std::atomic<std::uint64_t> bytes_requested_{0}, bytes_moved_{0}, bytes_verified_{0}, bytes_staged_{0};
     std::atomic<std::uint64_t> direct_{0}, staged_{0}, chunks_{0}, batches_{0};
-    std::atomic<std::uint64_t> queue_depth_{0}, queue_hw_{0}, active_hw_{0};
+    std::atomic<std::uint64_t> queue_depth_{0}, queue_hw_{0}, active_bytes_{0}, active_hw_{0};
     std::atomic<std::uint64_t> staging_{0}, staging_hw_{0};
     std::atomic<std::uint64_t> selections_{0}, fallbacks_{0}, integrity_{0}, backend_{0}, transport_{0};
     std::atomic<std::uint64_t> retry_count_{0}, cancellation_count_{0};

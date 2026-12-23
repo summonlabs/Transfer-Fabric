@@ -28,7 +28,7 @@ Error HostBackend::copy(const CopySpec& spec) {
         return Error(ErrorCategory::invalid_request, "host copy requires non-null pointers");
     }
     if (spec.bytes == 0) return Error();
-    std::memcpy(spec.dst_ptr, spec.src_ptr, static_cast<std::size_t>(spec.bytes));
+    std::memmove(spec.dst_ptr, spec.src_ptr, static_cast<std::size_t>(spec.bytes));
     return Error();
 }
 

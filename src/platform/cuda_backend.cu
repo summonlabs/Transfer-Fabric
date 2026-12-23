@@ -8,7 +8,10 @@ namespace transfer_fabric::platform::cuda {
 int device_count() noexcept {
     int n = 0;
     cudaError_t e = cudaGetDeviceCount(&n);
-    if (e != cudaSuccess) return 0;
+    if (e != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
     return n;
 }
 
@@ -20,7 +23,10 @@ const char* error_string(int code) noexcept {
 bool get_device_info(int ordinal, DeviceInfo& out) noexcept {
     cudaDeviceProp p;
     cudaError_t e = cudaGetDeviceProperties(&p, ordinal);
-    if (e != cudaSuccess) return false;
+    if (e != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
     out.ordinal = ordinal;
     out.name = p.name;
     out.vram_bytes = static_cast<std::uint64_t>(p.totalGlobalMem);
@@ -42,37 +48,71 @@ cudaMemcpyKind kind_for(MemoryDomain src, MemoryDomain dst) noexcept {
     if (!src_dev && dst_dev) return cudaMemcpyHostToDevice;
     return cudaMemcpyHostToHost;
 }
+// The runtime also keeps the failure as the thread's "last error". It is reported
+// here, so it is cleared: a later copy on this thread must not find it again.
 Error make_error(cudaError_t e, const char* what) noexcept {
     if (e == cudaSuccess) return Error();
+    (void)cudaGetLastError();
     return Error(ErrorCategory::backend_failure, static_cast<std::uint64_t>(e),
                  std::string(what) + ": " + cudaGetErrorString(e));
+}
+
+// Selects a device for the calling thread and puts the previous one back. The
+// selection is per thread, so every call that depends on it makes its own.
+class DeviceScope {
+public:
+    explicit DeviceScope(int device) noexcept {
+        if (device < 0) return;
+        error_ = cudaGetDevice(&previous_);
+        if (error_ != cudaSuccess || previous_ == device) return;
+        error_ = cudaSetDevice(device);
+        changed_ = error_ == cudaSuccess;
+    }
+    ~DeviceScope() { if (changed_) (void)cudaSetDevice(previous_); }
+    DeviceScope(const DeviceScope&) = delete;
+    DeviceScope& operator=(const DeviceScope&) = delete;
+    cudaError_t error() const noexcept { return error_; }
+private:
+    int previous_{0};
+    bool changed_{false};
+    cudaError_t error_{cudaSuccess};
+};
+
+int device_of(MemoryDomain src, MemoryDomain dst, int src_dev, int dst_dev) noexcept {
+    if (dst == MemoryDomain::device) return dst_dev;
+    return src == MemoryDomain::device ? src_dev : -1;
 }
 } // namespace
 
 Error device_copy(const void* src, void* dst, byte_count bytes,
                   MemoryDomain src_domain, MemoryDomain dst_domain,
                   int src_dev, int dst_dev) noexcept {
-    (void)src_dev; (void)dst_dev;
     if (bytes == 0) return Error();
     if (src == nullptr || dst == nullptr) {
         return Error(ErrorCategory::invalid_request, "cuda copy: null pointer");
     }
+    DeviceScope scope(device_of(src_domain, dst_domain, src_dev, dst_dev));
+    if (scope.error() != cudaSuccess) return make_error(scope.error(), "cudaSetDevice");
     cudaMemcpyKind kind = kind_for(src_domain, dst_domain);
     cudaError_t e = cudaMemcpy(dst, src, static_cast<std::size_t>(bytes), kind);
     if (e != cudaSuccess) return make_error(e, "cudaMemcpy");
-    e = cudaGetLastError();
-    if (e != cudaSuccess) return make_error(e, "cudaMemcpy");
+    // cudaMemcpy returns before a copy between two device regions is done.
+    if (kind == cudaMemcpyDeviceToDevice) {
+        e = cudaStreamSynchronize(nullptr);
+        if (e != cudaSuccess) return make_error(e, "cudaMemcpy");
+    }
     return Error();
 }
 
 Error async_copy(const void* src, void* dst, byte_count bytes,
                  MemoryDomain src_domain, MemoryDomain dst_domain,
                  int src_dev, int dst_dev, void* stream) noexcept {
-    (void)src_dev; (void)dst_dev;
     if (bytes == 0) return Error();
     if (src == nullptr || dst == nullptr) {
         return Error(ErrorCategory::invalid_request, "cuda async copy: null pointer");
     }
+    DeviceScope scope(device_of(src_domain, dst_domain, src_dev, dst_dev));
+    if (scope.error() != cudaSuccess) return make_error(scope.error(), "cudaSetDevice");
     cudaMemcpyKind kind = kind_for(src_domain, dst_domain);
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     cudaError_t e = cudaMemcpyAsync(dst, src, static_cast<std::size_t>(bytes), kind, s);
@@ -80,7 +120,10 @@ Error async_copy(const void* src, void* dst, byte_count bytes,
     return Error();
 }
 
-Error stream_create(void** stream) noexcept {
+Error stream_create(void** stream, int device) noexcept {
+    *stream = nullptr;
+    DeviceScope scope(device);
+    if (scope.error() != cudaSuccess) return make_error(scope.error(), "cudaSetDevice");
     cudaStream_t s;
     cudaError_t e = cudaStreamCreate(&s);
     if (e != cudaSuccess) return make_error(e, "cudaStreamCreate");
@@ -100,12 +143,7 @@ Error stream_sync(void* stream) noexcept {
 
 Error device_to_device(const void* src, void* dst, byte_count bytes,
                        int src_dev, int dst_dev) noexcept {
-    (void)src_dev; (void)dst_dev;
-    cudaError_t e = cudaMemcpy(const_cast<void*>(dst), src,
-                               static_cast<std::size_t>(bytes),
-                               cudaMemcpyDeviceToDevice);
-    if (e != cudaSuccess) return make_error(e, "cudaMemcpyDeviceToDevice");
-    return Error();
+    return device_copy(src, dst, bytes, MemoryDomain::device, MemoryDomain::device, src_dev, dst_dev);
 }
 
 } // namespace transfer_fabric::platform::cuda

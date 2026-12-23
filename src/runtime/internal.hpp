@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -34,6 +35,9 @@ struct EndpointRecord {
     std::uint64_t shm_handle{0};    // mapping handle
     void*         shm_map{nullptr};
     byte_count    shm_len{0};
+    // Which file a file or mmap endpoint names, whatever path was used for it.
+    std::uint64_t volume_id{0};
+    std::uint64_t file_id{0};
 
     ~EndpointRecord();   // closes file/shm handles if present
 };
@@ -48,10 +52,12 @@ struct TransferRecord {
     std::mutex mtx;
     std::condition_variable cv;
     bool notified{false};
+    bool settled{false};               // the outcome is decided; cancel() comes too late (guarded by mtx)
     std::atomic<bool> cancel{false};
     std::atomic<bool> started{false};
-    std::atomic<int> deps_left{0};
-    std::atomic<int> deps_failed{0};
+    // Guarded by the runtime's dependency lock.
+    bool waiting{false};               // admitted, but a dependency has not completed yet
+    std::size_t deps_left{0};
     std::vector<TransferId> deps;
     // Pre-reserved staging buffers per intermediate node (indexed by node index).
     std::vector<std::vector<StagingBuffer>> staging_bufs;
@@ -118,8 +124,15 @@ struct RunContext {
     std::size_t pipeline_depth{2};
 };
 
-// Executes a single transfer to a terminal (possibly failed) state. Returns the
-// terminal error (empty == success). Never throws.
+// The memory domains a route passes: source, staging steps, destination.
+std::vector<MemoryDomain> route_domains(const Route& route);
+
+// The integrity mode that applies to a transfer: the override, or the policy's.
+VerificationMode verification_mode(const TransferOptions& opts) noexcept;
+
+// Copies and verifies a single transfer. Returns the error that ended it (empty
+// == success). The staging buffers on the record are no longer in use when it
+// returns. May throw std::bad_alloc.
 Error run_transfer(RunContext& ctx);
 
 // Helper: hash a region of an endpoint (host/device/file/shared/mmap) into a digest.

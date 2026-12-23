@@ -1,5 +1,7 @@
 #include "transfer_fabric/chunking.hpp"
 
+#include <bit>
+
 namespace transfer_fabric {
 
 ChunkPlan ChunkPlan::build(const ChunkPlanInput& in) {
@@ -92,6 +94,14 @@ std::vector<Chunk> ChunkPlan::materialize() const {
         v.push_back(c);
     }
     return v;
+}
+
+byte_count staging_buffer_size(byte_count chunk, byte_count total) noexcept {
+    if (total >= chunk) return chunk;
+    // total < chunk, so the rounded value is only used where it is smaller.
+    if (total > (byte_count(1) << 62)) return chunk;
+    const byte_count rounded = std::bit_ceil(total < 4096 ? byte_count(4096) : total);
+    return rounded < chunk ? rounded : chunk;
 }
 
 std::vector<Chunk> materialize_plan(const ChunkPlan& plan) { return plan.materialize(); }
